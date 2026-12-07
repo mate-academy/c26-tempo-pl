@@ -32,7 +32,7 @@ Potrzebujesz klucza Anthropic API. Utwórz go w Claude Console (platform.claude.
    gh label create docs --repo <twój-login>/c26-tempo-pl
    ```
 
-5. Dla workflow z theory-1 zainstaluj Claude GitHub App (github.com/apps/claude) w forku. Workflow z theory-2 działa z tokenem joba i nie potrzebuje aplikacji.
+5. Dla workflow z theory-1 zainstaluj Claude GitHub App (github.com/apps/claude) w forku i ustaw `theory-1` jako gałąź domyślną: Settings → General → Default branch. Akcja z aplikacją porównuje plik workflow z wersją w gałęzi domyślnej i przy niezgodności jest pomijana: kroki są zielone, a status `AI review` to „PR nie został sprawdzony”. Dla workflow z theory-2 przywróć `main` jako gałąź domyślną: ten workflow działa z tokenem joba i nie potrzebuje aplikacji.
 6. Dodaj regułę dla gałęzi `main` i `theory-1`: wymagane sprawdzenie `AI review` i „Require conversation resolution before merging”.
 7. Otwórz PR wewnątrz swojego forka:
    - theory-2: baza `main`, gałąź `feature/TEMPO-731-cancel-refund`;
@@ -46,6 +46,17 @@ Potrzebujesz klucza Anthropic API. Utwórz go w Claude Console (platform.claude.
 
 PR z forka do tego repozytorium nie uruchamia przeglądu: takie uruchomienia nie mają dostępu do sekretów (theory-2).
 
+## Ręczne pominięcie dla PR-ów z forków
+
+Etykieta `ai-review-skip` na PR-ze z forka działa przez `ai-review-skip.yml` na zdarzeniu `pull_request_target`. W publicznym repozytorium GitHub domyślnie blokuje to zdarzenie. Żeby workflow się uruchamiał, utwórz politykę:
+
+1. Settings → Actions → Policies → New policy.
+2. Enforcement status: Active.
+3. Add target → ścieżka `.github/workflows/ai-review-skip.yml`. Usuń kryterium „All workflows”: Restrict events dopuszcza tylko wybrane zdarzenia, a bez tej zmiany ograniczenie objęłoby wszystkie workflow.
+4. Restrict events → tylko `pull_request_target`.
+
+`ai-review-skip.yml` nie pobiera niczego z gałęzi PR-a i ma tylko `statuses: write`, więc dopuszczenie dla niego tego zdarzenia jest bezpieczne.
+
 ## Model i koszt
 
 Workflow ustawiają `--model claude-opus-5-5`: do przeglądu zalecamy Opus. Żeby oszczędzić, ustaw `claude-sonnet-5-5` albo `claude-haiku-5-5`. Zmieniaj wiersz `--model` w pliku `.github/workflows/ai-review.yml` w gałęzi bazowej (`main` albo `theory-1`) swojego forka. Nie zmieniaj go w gałęzi PR-a: wtedy zmiana workflow trafi do diffu, który czyta agent.
@@ -56,7 +67,6 @@ Każde przejście ma limit `--max-budget-usd 1`, a przegląd składa się z dwó
 
 - W przypadku repozytorium jest prywatne. To repozytorium jest publiczne: na GitHub Free reguły gałęzi działają tylko w repozytoriach publicznych.
 - Tickety znajdują się w `.jira/` zamiast w Jirze. Nie ma sekretów Jiry.
-- Job z agentem ustawia `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"`: klucz API nie trafia do środowiska poleceń, które uruchamia agent.
 - Nie ma testów integracyjnych ani bazy staging: `ci.yml` uruchamia typecheck, lint i testy jednostkowe.
 
 ## Sprawdzanie zmian
