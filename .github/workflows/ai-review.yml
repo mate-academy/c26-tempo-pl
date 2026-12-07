@@ -149,9 +149,29 @@ jobs:
             set_status failure "PR nie został sprawdzony: brak wyniku od agenta"
             exit 1
           fi
-          echo "$OUT" | jq --arg sha "$HEAD_SHA" '{commit_id: $sha, event: "COMMENT",
-            comments: [.findings[] | select(.severity != "note") | {path: .file, line: .line, side: "RIGHT",
-              body: "[\(.severity)] \(if .condition == 0 then "poza ticketem" else "warunek \(.condition)" end): \(.message)"}]}' > review.json
+          # wiersze nowej wersji plików, które są w diffie PR-a: przy nich GitHub przyjmuje komentarze
+          gh pr diff "$PR_NUMBER" | awk '
+            /^diff --git / { file = ""; next }
+            /^\+\+\+ / { file = ($2 == "/dev/null") ? "" : substr($2, 3); next }
+            /^@@/ { split($3, h, ","); line = substr(h[1], 2) + 0; next }
+            /^[ +]/ && file != "" { print file ":" line; line++ }
+          ' > diff-lines.txt
+          if [ ! -s diff-lines.txt ]; then
+            set_status failure "PR nie został sprawdzony: w diffie nie ma wierszy na komentarze"
+            exit 1
+          fi
+          first=$(head -n 1 diff-lines.txt)
+          # uwagi spoza diffu trafiają na pierwszy wiersz diffu z dopiskiem: wątek zostaje i blokuje scalenie
+          echo "$OUT" | jq --arg sha "$HEAD_SHA" --arg first "$first" --rawfile lines diff-lines.txt '
+            ($lines | split("\n")) as $ok
+            | {commit_id: $sha, event: "COMMENT",
+               comments: [.findings[] | select(.severity != "note")
+                 | ("\(.file):\(.line)") as $at
+                 | (any($ok[]; . == $at)) as $in
+                 | {path: (if $in then .file else ($first | split(":")[0]) end),
+                    line: (if $in then .line else ($first | split(":")[1] | tonumber) end),
+                    side: "RIGHT",
+                    body: "[\(.severity)] \(if .condition == 0 then "poza ticketem" else "warunek \(.condition)" end)\(if $in then "" else " (\($at) poza diffem)" end): \(.message)"}]}' > review.json
           if [ "$(jq '.comments | length' review.json)" -gt 0 ] &&
              ! gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews" --input review.json > /dev/null; then
             set_status failure "PR nie został sprawdzony: GitHub nie przyjął komentarzy przy wierszach"
