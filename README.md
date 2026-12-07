@@ -21,7 +21,7 @@ Krok pobiera klucz z nazwy gałęzi i czyta plik z gałęzi bazowej PR-a. Dlateg
 
 Potrzebujesz klucza Anthropic API. Utwórz go w Claude Console (platform.claude.com) w osobnym workspace z miesięcznym limitem.
 
-1. Zrób fork repozytorium.
+1. Zrób fork repozytorium. Odznacz „Copy the `main` branch only”: potrzebne są wszystkie gałęzie.
 2. W forku otwórz kartę Actions i włącz workflow.
 3. Dodaj sekret: Settings → Secrets and variables → Actions → New repository secret, nazwa `ANTHROPIC_API_KEY`.
 4. Sprawdź etykiety `ai-review`, `ai-review-skip` i `docs`. Jeśli ich nie ma, utwórz je:
