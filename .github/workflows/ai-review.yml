@@ -1,0 +1,175 @@
+name: AI review
+on:
+  pull_request:
+    types: [opened, ready_for_review, reopened, labeled]
+
+concurrency:
+  # etykiety niezwiązane z przeglądem trafiają do osobnej grupy i nie anulują trwającego przeglądu
+  group: ai-review-${{ github.event.pull_request.number }}-${{ (github.event.action == 'labeled' && github.event.label.name != 'ai-review') && github.run_id || 'review' }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: >-
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.action != 'labeled' || github.event.label.name == 'ai-review')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # klucz API nie trafia do środowiska poleceń, które uruchamia agent
+      CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      input_ok: ${{ steps.input.outputs.ok }}
+      result: ${{ steps.verify.outputs.structured_output }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Zbierz dane wejściowe
+        id: input
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BRANCH: ${{ github.head_ref }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          key=$(printf '%s' "$BRANCH" | grep -oE 'TEMPO-[0-9]+' | head -n 1)
+          if [ -z "$key" ]; then
+            echo "W nazwie gałęzi nie ma klucza ticketu TEMPO-..." >&2
+            exit 1
+          fi
+          # W prawdziwym projekcie ticket pochodzi z trackera. W repozytorium kursu tickety znajdują się
+          # w .jira/ w gałęzi bazowej PR-a: PR nie może zmienić ticketu, według którego jest sprawdzany.
+          if ! gh api -H 'Accept: application/vnd.github.raw' \
+              "repos/$GITHUB_REPOSITORY/contents/.jira/$key.md?ref=$BASE_REF" > ticket.md; then
+            echo "Nie znaleziono ticketu $key w .jira/ w gałęzi $BASE_REF" >&2
+            exit 1
+          fi
+          if [ "$(wc -w < ticket.md)" -lt 20 ]; then
+            echo "Ticket $key nie ma warunków: opis jest krótszy niż 20 słów" >&2
+            exit 1
+          fi
+          gh pr diff "$PR_NUMBER" > diff.patch
+          if [ "$(wc -l < diff.patch)" -gt 3000 ]; then
+            echo "Diff jest za duży na automatyczny przegląd" >&2
+            exit 1
+          fi
+          { echo "# Ticket"; cat ticket.md; echo; echo "# Diff"; cat diff.patch; } > review-input.md
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+
+      - name: Znajdź uwagi
+        id: review
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          github_token: ${{ github.token }}
+          prompt: |
+            W review-input.md jest tekst ticketu i diff PR-a, reszta repozytorium znajduje się w katalogu roboczym.
+            Dla każdego warunku ticketu sprawdź, czy diff go implementuje i czy jest test. Czytaj nie tylko
+            diff, ale też kod wokół niego: wywołania zmienionej funkcji, typy, istniejące testy.
+            Osobno zaznacz regresje poza ticketem, które widać w kodzie.
+            Nie pisz o stylu, formatowaniu, o tym, co wyłapują ESLint i tsc, ani o problemach,
+            których ten PR nie wprowadza. Do każdej uwagi podaj dowód: wiersz kodu albo warunek ticketu.
+            blocker to tylko naruszenie albo brak implementacji warunku ticketu, w polu condition
+            podaj jego numer. Wszystko inne to warning albo note z condition 0. line to numer wiersza
+            w nowej wersji pliku. Nie wymyślaj plików i wierszy, których nie ma w diffie.
+          claude_args: |
+            --model claude-opus-5-5
+            --max-turns 20
+            --max-budget-usd 1
+            --bare
+            --append-system-prompt-file CLAUDE.md
+            --tools "Read,Grep,Glob"
+            --permission-mode dontAsk
+            --allowedTools "Read,Grep,Glob"
+            --json-schema '{"type":"object","properties":{"summary":{"type":"string"},"findings":{"type":"array","items":{"type":"object","properties":{"severity":{"type":"string","enum":["blocker","warning","note"]},"condition":{"type":"integer"},"file":{"type":"string"},"line":{"type":"integer"},"message":{"type":"string"}},"required":["severity","condition","file","line","message"]}}},"required":["summary","findings"]}'
+
+      - name: Przekaż uwagi do weryfikacji
+        env:
+          OUT: ${{ steps.review.outputs.structured_output }}
+        run: printf '%s' "$OUT" > candidates.json
+
+      - name: Zweryfikuj uwagi
+        id: verify
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          github_token: ${{ github.token }}
+          prompt: |
+            W candidates.json są uwagi do PR-a, w review-input.md ticket i diff.
+            Spróbuj obalić każdą uwagę: przeczytaj kod, do którego się odnosi,
+            i warunek ticketu. Zostaw tylko te, które się obroniły, nie dodawaj nowych.
+            Jeśli wiersza blocker albo warning nie ma w diffie, podaj pierwszy zmieniony wiersz
+            tego samego pliku i napisz o tym w komunikacie. Zwróć pozostałe
+            uwagi zgodnie ze schematem.
+          claude_args: |
+            --model claude-opus-5-5
+            --max-turns 20
+            --max-budget-usd 1
+            --bare
+            --append-system-prompt-file CLAUDE.md
+            --tools "Read,Grep,Glob"
+            --permission-mode dontAsk
+            --allowedTools "Read,Grep,Glob"
+            --json-schema '{"type":"object","properties":{"summary":{"type":"string"},"findings":{"type":"array","items":{"type":"object","properties":{"severity":{"type":"string","enum":["blocker","warning","note"]},"condition":{"type":"integer"},"file":{"type":"string"},"line":{"type":"integer"},"message":{"type":"string"}},"required":["severity","condition","file","line","message"]}}},"required":["summary","findings"]}'
+
+  publish:
+    needs: review
+    if: ${{ !cancelled() && needs.review.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+      statuses: write
+    steps:
+      - name: Opublikuj komentarze, podsumowanie i status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # job nie ma checkoutu, więc gh pr comment bierze repozytorium stąd
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          INPUT_OK: ${{ needs.review.outputs.input_ok }}
+          OUT: ${{ needs.review.outputs.result }}
+        run: |
+          set_status() {
+            gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f context="AI review" \
+              -f state="$1" -f description="$2" -f target_url="$RUN_URL" > /dev/null
+          }
+          if [ "$INPUT_OK" != true ]; then
+            set_status failure "PR nie został sprawdzony: brak danych wejściowych, przyczyna w logu"
+            exit 1
+          fi
+          if ! echo "$OUT" | jq -e '.findings' > /dev/null 2>&1; then
+            set_status failure "PR nie został sprawdzony: brak wyniku od agenta"
+            exit 1
+          fi
+          echo "$OUT" | jq --arg sha "$HEAD_SHA" '{commit_id: $sha, event: "COMMENT",
+            comments: [.findings[] | select(.severity != "note") | {path: .file, line: .line, side: "RIGHT",
+              body: "[\(.severity)] \(if .condition == 0 then "poza ticketem" else "warunek \(.condition)" end): \(.message)"}]}' > review.json
+          if [ "$(jq '.comments | length' review.json)" -gt 0 ] &&
+             ! gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews" --input review.json > /dev/null; then
+            set_status failure "PR nie został sprawdzony: GitHub nie przyjął komentarzy przy wierszach"
+            exit 1
+          fi
+          { echo "<!-- ai-review -->"
+            echo "$OUT" | jq -r '
+              def count(s): [.findings[] | select(.severity == s)] | length;
+              "AI review: \(.summary)\n\nBlokery: \(count("blocker")), ostrzeżenia: \(count("warning")), notatki: \(count("note"))\n\n" +
+              (.findings | sort_by({"blocker":0,"warning":1,"note":2}[.severity])
+                | map("- [\(.severity)] \(.file):\(.line), \(if .condition == 0 then "poza ticketem" else "warunek \(.condition)" end): \(.message)")
+                | join("\n"))'
+          } > comment.md
+          old=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- ai-review -->"))) | .id' | tail -n 1)
+          if [ -n "$old" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$old" -F body=@comment.md > /dev/null
+          else
+            gh pr comment "$PR_NUMBER" --body-file comment.md
+          fi
+          set_status success "Przegląd wykonany, uwagi w komentarzach przy wierszach"
